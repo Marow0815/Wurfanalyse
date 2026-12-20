@@ -1,0 +1,17 @@
+Wurfmuster als APK bauen lassen (kostenlos über GitHub)
+
+1. Entpacke dieses Zip auf dem PC.
+2. Lege auf github.com ein neues Repository an (Name z. B. "wurfmuster", Sichtbarkeit egal).
+3. Klicke im Repository auf "Add file" > "Upload files" und ziehe den INHALT des
+   entpackten Ordners hinein (alle Dateien und Ordner: www, icons, .github, package.json ...).
+   Klicke dann auf "Commit changes".
+   Hinweis: Wenn der versteckte Ordner ".github" nicht mit hochgeladen wurde, lege die Datei
+   von Hand an: "Add file" > "Create new file", als Name  .github/workflows/apk.yml  eingeben
+   und den Inhalt der Datei aus diesem Zip einfügen.
+4. Öffne oben den Reiter "Actions". Der Lauf "APK bauen" startet automatisch
+   (sonst links "APK bauen" wählen > "Run workflow"). Er dauert ca. 5-8 Minuten.
+5. Wenn der Lauf einen grünen Haken hat, öffne ihn und lade unten unter "Artifacts"
+   "Wurfmuster-APK" herunter. Darin liegt die Datei app-debug.apk.
+6. Kopiere die APK aufs Android-Handy (oder lade sie dort direkt herunter) und öffne sie.
+   Android fragt, ob die Installation aus dieser Quelle erlaubt ist: einmal zustimmen.
+   Beim ersten Start erlaubst du der App den Kamerazugriff.

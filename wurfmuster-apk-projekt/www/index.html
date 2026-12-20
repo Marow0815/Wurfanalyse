@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14301f">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Wurfmuster – Dart-Bewegungsanalyse</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600&family=Barlow:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--felt:#14301f;--felt2:#1d4229;--chalk:#ede9dd;--dim:#a8b3a2;--red:#c8372d;--brass:#c9a24b}
+*{box-sizing:border-box}
+html{color-scheme:dark}
+body{margin:0;background:var(--felt);color:var(--chalk);font:16px/1.5 Barlow,system-ui,sans-serif;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+main{max-width:560px;margin:0 auto;padding:16px 16px 48px}
+h1,h2{font-family:'Barlow Condensed','Arial Narrow',sans-serif;font-weight:600;margin:0}
+h1{font-size:36px;line-height:1.05;margin:8px 0 4px}
+h2{font-size:24px;margin:28px 0 8px}
+p{margin:0 0 12px}.dim{color:var(--dim)}
+.stage{position:relative;background:#000;border-radius:6px;overflow:hidden;aspect-ratio:3/4;display:none}
+.stage.on{display:block}
+.stage video,.stage canvas{position:absolute;inset:0;width:100%;height:100%}
+.row{display:flex;gap:8px;margin:12px 0;flex-wrap:wrap}
+button{font:500 16px Barlow,system-ui,sans-serif;color:var(--chalk);background:var(--felt2);border:1px solid #3a5f46;border-radius:6px;padding:12px 16px;min-height:48px;cursor:pointer}
+button:focus-visible{outline:3px solid var(--brass);outline-offset:2px}
+button.primary{background:var(--red);border-color:var(--red);flex:1;font-size:18px}
+button.primary.rec{background:var(--chalk);color:var(--felt);border-color:var(--chalk)}
+button[aria-pressed=true]{border-color:var(--brass);color:var(--brass)}
+#status{min-height:48px}
+dl{display:grid;grid-template-columns:1fr auto;gap:0;margin:0}
+dt,dd{margin:0;padding:8px 0;border-bottom:1px solid #2c4d37}
+dd{text-align:right;font-variant-numeric:tabular-nums}
+canvas.chart{width:100%;background:var(--felt2);border-radius:6px;display:block}
+.note{font-size:14px;color:var(--dim)}
+</style>
+</head>
+<body>
+<main>
+<h1>Wurfmuster</h1>
+<p class="dim">Filmt deinen Dartwurf von der Seite, erkennt Schulter, Ellbogen und Handgelenk und legt mehrere Würfe zu einem Bewegungsmuster übereinander.</p>
+
+<div class="row" role="group" aria-label="Wurfarm">
+  <button id="armR" aria-pressed="true">Rechter Wurfarm</button>
+  <button id="armL" aria-pressed="false">Linker Wurfarm</button>
+</div>
+
+<div class="stage" id="stage"><video id="video" playsinline muted></video><canvas id="ov"></canvas></div>
+<p id="status" role="status">Stell das Handy auf Schulterhöhe seitlich zu deinem Wurfarm, etwa 2–3 m entfernt, am besten auf ein Stativ oder gegen eine Wand gelehnt.</p>
+
+<div class="row">
+  <button class="primary" id="main">Kamera starten</button>
+</div>
+
+<h2>Oder mit Video</h2>
+<p class="note">Funktioniert ohne Kamera-Freigabe im Browser. Film einen Wurf (ca. 3 Sekunden, von der Seite, möglichst mit 60 Bildern pro Sekunde) und lass ihn hier analysieren. Pro Video ein Wurf.</p>
+<div class="row">
+  <button id="vidCam">Wurf mit Kamera-App filmen</button>
+  <button id="vidPick">Videos auswählen</button>
+</div>
+<input type="file" id="fileCam" accept="video/*" capture="environment" hidden>
+<input type="file" id="filePick" accept="video/*" multiple hidden>
+
+<section id="results" hidden>
+  <h2>Dein Muster</h2>
+  <p id="count" class="dim"></p>
+  <dl id="metrics"></dl>
+  <p id="verdict" style="margin-top:12px"></p>
+
+  <h2>Handgelenk-Bahn</h2>
+  <p class="note">Bahn des Handgelenks relativ zur Schulter, auf deine Armlänge normiert. Dünn: einzelne Würfe. Gold: Durchschnitt. Roter Punkt: Release.</p>
+  <canvas class="chart" id="cPath" width="640" height="440"></canvas>
+
+  <h2>Ellbogenwinkel</h2>
+  <p class="note">Winkel über die Zeit, alle Würfe am Release ausgerichtet (senkrechte Linie).</p>
+  <canvas class="chart" id="cAng" width="640" height="360"></canvas>
+
+  <div class="row">
+    <button id="delLast">Letzten Wurf löschen</button>
+    <button id="delAll">Alle löschen</button>
+  </div>
+</section>
+</main>
+
+<script type="module">
+import {PoseLandmarker, FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const $ = s => document.querySelector(s);
+const video = $('#video'), ov = $('#ov'), ctx = ov.getContext('2d');
+const mainBtn = $('#main'), statusEl = $('#status');
+const IDX = {right:[12,14,16], left:[11,13,15]};
+const N_PRE = 30, N_POST = 20, KEY = 'wurfmuster-v1';
+let landmarker, arm = 'right', state = 'off', rec = [], throws = [];
+
+const say = t => statusEl.textContent = t;
+const d = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+const mean = a => a.reduce((x,y)=>x+y,0)/a.length;
+const std = a => { const m = mean(a); return Math.sqrt(mean(a.map(v=>(v-m)**2))); };
+const median = a => [...a].sort((x,y)=>x-y)[Math.floor(a.length/2)];
+const angle = (s,e,w) => {
+  const ax=s.x-e.x, ay=s.y-e.y, bx=w.x-e.x, by=w.y-e.y;
+  return Math.acos(Math.max(-1,Math.min(1,(ax*bx+ay*by)/(Math.hypot(ax,ay)*Math.hypot(bx,by)))))*180/Math.PI;
+};
+
+try { throws = JSON.parse(localStorage.getItem(KEY) || '[]'); } catch(e) { throws = []; }
+
+function setArm(a){
+  arm = a;
+  $('#armR').setAttribute('aria-pressed', a==='right');
+  $('#armL').setAttribute('aria-pressed', a==='left');
+}
+$('#armR').onclick = () => setArm('right');
+$('#armL').onclick = () => setArm('left');
+
+async function ensureModel(){
+  if (landmarker) return;
+  const fs = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+  const opts = m => ({baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task", delegate:m}, runningMode:"VIDEO", numPoses:1});
+  try { landmarker = await PoseLandmarker.createFromOptions(fs, opts("GPU")); }
+  catch(e){ landmarker = await PoseLandmarker.createFromOptions(fs, opts("CPU")); }
+}
+
+async function startCamera(){
+  mainBtn.disabled = true;
+  say('Modell wird geladen …');
+  let phase = 'Modell';
+  try {
+    await ensureModel();
+    phase = 'Kamera';
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment', width:{ideal:1280}, height:{ideal:720}, frameRate:{ideal:60}}, audio:false});
+    video.srcObject = stream;
+    await video.play();
+    ov.width = video.videoWidth; ov.height = video.videoHeight;
+    $('#stage').style.aspectRatio = video.videoWidth + '/' + video.videoHeight;
+    $('#stage').classList.add('on');
+    state = 'idle';
+    mainBtn.textContent = 'Wurf aufnehmen';
+    mainBtn.disabled = false;
+    say('Bereit. Tippe auf „Wurf aufnehmen“, geh in Position und wirf nach dem Countdown.');
+    next(loop);
+  } catch(err) {
+    mainBtn.disabled = false;
+    say(phase === 'Modell'
+      ? 'Das Posenmodell konnte nicht geladen werden (' + (err.message || err) + '). Die Seite braucht Internet und Zugriff auf cdn.jsdelivr.net und storage.googleapis.com. In einer eingeschränkten Vorschau (z. B. innerhalb von Claude) oder mit Werbe-/Tracking-Blocker wird das blockiert. Öffne die Datei stattdessen von deinem eigenen Webserver über https://.'
+      : 'Die Kamera konnte nicht gestartet werden (' + (err.message || err) + '). Die Seite muss über https:// geöffnet werden und die Kamera-Berechtigung braucht „Erlauben“. Alternativ: Nutze unten „Wurf mit Kamera-App filmen“, das braucht keine Browser-Berechtigung.');
+  }
+}
+
+const next = cb => video.requestVideoFrameCallback ? video.requestVideoFrameCallback(cb) : requestAnimationFrame(cb);
+
+function loop(){
+  const W = ov.width, H = ov.height;
+  ctx.clearRect(0,0,W,H);
+  const res = landmarker.detectForVideo(video, performance.now());
+  const lm = res.landmarks && res.landmarks[0];
+  if (lm) {
+    const [si,ei,wi] = IDX[arm];
+    const P = i => ({x:lm[i].x*W, y:lm[i].y*H});
+    const s=P(si), e=P(ei), w=P(wi);
+    ctx.lineWidth = Math.max(3, W/160); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+    ctx.strokeStyle = '#c9a24b';
+    ctx.beginPath(); ctx.moveTo(s.x,s.y); ctx.lineTo(e.x,e.y); ctx.lineTo(w.x,w.y); ctx.stroke();
+    ctx.fillStyle = '#ede9dd';
+    [s,e,w].forEach(p => { ctx.beginPath(); ctx.arc(p.x,p.y,ctx.lineWidth*1.6,0,7); ctx.fill(); });
+    if (state === 'rec') {
+      rec.push({t:performance.now(), s, e, w});
+      ctx.strokeStyle = '#c8372d';
+      ctx.beginPath(); rec.forEach((r,i) => i ? ctx.lineTo(r.w.x,r.w.y) : ctx.moveTo(r.w.x,r.w.y)); ctx.stroke();
+    }
+  }
+  next(loop);
+}
+
+mainBtn.onclick = async () => {
+  if (state === 'off') return startCamera();
+  if (state === 'idle') {
+    state = 'count';
+    for (let i=3; i>0; i--) { say('Wurf in ' + i + ' …'); await new Promise(r => setTimeout(r, 1000)); }
+    rec = []; state = 'rec';
+    mainBtn.textContent = 'Wurf beendet'; mainBtn.classList.add('rec');
+    say('Aufnahme läuft. Wirf jetzt und tippe danach auf „Wurf beendet“.');
+    return;
+  }
+  if (state === 'rec') {
+    state = 'idle';
+    mainBtn.textContent = 'Wurf aufnehmen'; mainBtn.classList.remove('rec');
+    const t = analyze(rec);
+    if (!t) { say('Kein Wurf erkannt. Achte darauf, dass Schulter, Ellbogen und Handgelenk die ganze Zeit sichtbar sind, und versuche es noch einmal.'); return; }
+    throws.push(t); save(); render();
+    say('Wurf ' + throws.length + ' gespeichert. Wirf weiter, je mehr Würfe, desto aussagekräftiger das Muster.');
+  }
+};
+
+function resampleAt(vals, times, t){
+  if (t <= times[0]) return vals[0];
+  for (let i=1; i<times.length; i++) if (t <= times[i]) {
+    const f = (t-times[i-1]) / (times[i]-times[i-1] || 1);
+    return vals[i-1] + (vals[i]-vals[i-1])*f;
+  }
+  return vals[vals.length-1];
+}
+
+function analyze(r){
+  if (r.length < 12) return null;
+  const sm = k => r.map((_,i) => { const a=r[Math.max(0,i-1)][k], b=r[i][k], c=r[Math.min(r.length-1,i+1)][k]; return {x:(a.x+b.x+c.x)/3, y:(a.y+b.y+c.y)/3}; });
+  const S = sm('s'), E = sm('e'), Wr = sm('w'), T = r.map(x => x.t);
+  const L = median(r.map((_,i) => d(S[i],E[i]) + d(E[i],Wr[i])));
+  if (!L) return null;
+  const rel = Wr.map((p,i) => ({x:(p.x-S[i].x)/L, y:(p.y-S[i].y)/L}));
+  const speed = rel.map((p,i) => i ? d(p,rel[i-1]) / ((T[i]-T[i-1])/1000 || 1) : 0);
+  let ri = 0; speed.forEach((v,i) => { if (v > speed[ri]) ri = i; });
+  if (ri < 4 || ri > r.length-3 || speed[ri] < 1.5) return null;
+  const tr = T[ri], t0 = Math.max(T[0], tr-1000), t1 = Math.min(T[T.length-1], tr+400);
+  const ang = r.map((_,i) => angle(S[i],E[i],Wr[i]));
+  const pre = r.map((_,i)=>i).filter(i => T[i]>=t0 && T[i]<=tr);
+  const imin = pre.reduce((m,i) => ang[i] < ang[m] ? i : m, pre[0]);
+  const sign = Math.sign(rel[ri].x - rel[imin].x) || 1;
+  const times = [], elbow = [], px = [], py = [];
+  for (let k=0; k<N_PRE; k++) times.push(t0 + (tr-t0)*k/N_PRE);
+  for (let k=0; k<N_POST; k++) times.push(tr + (t1-tr)*k/(N_POST-1));
+  const relx = rel.map(p => p.x*sign), rely = rel.map(p => p.y);
+  times.forEach(t => { elbow.push(resampleAt(ang,T,t)); px.push(resampleAt(relx,T,t)); py.push(resampleAt(rely,T,t)); });
+  const win = pre.filter(i => i <= ri);
+  const eRel = win.map(i => ({x:(E[i].x-S[i].x)/L, y:(E[i].y-S[i].y)/L}));
+  const m = {
+    auszug: Math.min(...win.map(i => ang[i])),
+    release: ang[ri],
+    tempo: speed[ri],
+    dauer: tr - T[imin],
+    ellbogen: Math.hypot(std(eRel.map(p=>p.x)), std(eRel.map(p=>p.y)))*100,
+    schulter: Math.hypot(std(win.map(i=>S[i].x/L)), std(win.map(i=>S[i].y/L)))*100
+  };
+  return {elbow, px, py, m};
+}
+
+function save(){ try { localStorage.setItem(KEY, JSON.stringify(throws)); } catch(e){} }
+
+const fmt = (a,u,dg=0) => mean(a).toFixed(dg) + ' ± ' + std(a).toFixed(dg) + ' ' + u;
+function render(){
+  $('#results').hidden = throws.length === 0;
+  if (!throws.length) return;
+  $('#count').textContent = throws.length + (throws.length===1 ? ' Wurf' : ' Würfe') + ' im Muster' + (throws.length<3 ? ' – ab 3 Würfen wird die Streuung aussagekräftig.' : '.');
+  const g = k => throws.map(t => t.m[k]);
+  const rows = [
+    ['Ellbogenwinkel beim Ausholen', fmt(g('auszug'),'°')],
+    ['Ellbogenwinkel beim Release', fmt(g('release'),'°')],
+    ['Dauer Ausholen bis Release', fmt(g('dauer'),'ms')],
+    ['Spitzentempo Handgelenk', fmt(g('tempo'),'Armlängen/s',1)],
+    ['Ellbogen-Bewegung vor dem Release', fmt(g('ellbogen'),'% der Armlänge',1)],
+    ['Schulter-Bewegung vor dem Release', fmt(g('schulter'),'% der Armlänge',1)]
+  ];
+  $('#metrics').innerHTML = rows.map(r => '<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('');
+  const spread = mean(Array.from({length:N_PRE+N_POST}, (_,i) => std(throws.map(t => t.elbow[i]))));
+  $('#verdict').textContent = throws.length < 2 ? '' :
+    'Streuung des Ellbogenwinkels über die ganze Bewegung: ' + spread.toFixed(1) + '° – ' +
+    (spread < 6 ? 'sehr gleichmäßig.' : spread < 12 ? 'solide, aber mit Luft nach oben.' : 'noch unruhig, die Würfe unterscheiden sich deutlich.');
+  drawPaths(); drawAngles();
+}
+
+function drawPaths(){
+  const c = $('#cPath'), x = c.getContext('2d'), W = c.width, H = c.height, pad = 30;
+  x.clearRect(0,0,W,H);
+  const xs = throws.flatMap(t=>t.px), ys = throws.flatMap(t=>t.py);
+  const x0=Math.min(...xs), x1=Math.max(...xs), y0=Math.min(...ys), y1=Math.max(...ys);
+  const sc = Math.min((W-2*pad)/((x1-x0)||1), (H-2*pad)/((y1-y0)||1));
+  const ox = (W-(x1-x0)*sc)/2 - x0*sc, oy = (H-(y1-y0)*sc)/2 - y0*sc;
+  const X = v => v*sc+ox, Y = v => v*sc+oy;
+  const line = (px,py,col,w) => { x.beginPath(); px.forEach((v,i)=> i ? x.lineTo(X(v),Y(py[i])) : x.moveTo(X(v),Y(py[i]))); x.strokeStyle=col; x.lineWidth=w; x.lineJoin='round'; x.stroke(); };
+  throws.forEach(t => line(t.px,t.py,'rgba(237,233,221,.35)',2));
+  const n = N_PRE+N_POST;
+  const mx = Array.from({length:n},(_,i)=>mean(throws.map(t=>t.px[i]))), my = Array.from({length:n},(_,i)=>mean(throws.map(t=>t.py[i])));
+  line(mx,my,'#c9a24b',5);
+  x.fillStyle = '#c8372d'; x.beginPath(); x.arc(X(mx[N_PRE]),Y(my[N_PRE]),8,0,7); x.fill();
+}
+
+function drawAngles(){
+  const c = $('#cAng'), x = c.getContext('2d'), W = c.width, H = c.height, l = 48, r = 14, t = 14, b = 28;
+  x.clearRect(0,0,W,H);
+  const all = throws.flatMap(t=>t.elbow), lo = Math.floor(Math.min(...all)/30)*30, hi = Math.ceil(Math.max(...all)/30)*30 || lo+30;
+  const X = i => l + (W-l-r)*i/(N_PRE+N_POST-1), Y = v => t + (H-t-b)*(1-(v-lo)/((hi-lo)||1));
+  x.font = '18px Barlow, sans-serif'; x.fillStyle = '#a8b3a2'; x.strokeStyle = '#2c4d37'; x.lineWidth = 1;
+  for (let v=lo; v<=hi; v+=30) { x.beginPath(); x.moveTo(l,Y(v)); x.lineTo(W-r,Y(v)); x.stroke(); x.fillText(v+'°',6,Y(v)+6); }
+  x.strokeStyle = '#c8372d'; x.beginPath(); x.moveTo(X(N_PRE),t); x.lineTo(X(N_PRE),H-b); x.stroke();
+  x.fillText('Release', X(N_PRE)+6, H-8);
+  const line = (a,col,w) => { x.beginPath(); a.forEach((v,i)=> i ? x.lineTo(X(i),Y(v)) : x.moveTo(X(i),Y(v))); x.strokeStyle=col; x.lineWidth=w; x.lineJoin='round'; x.stroke(); };
+  throws.forEach(t => line(t.elbow,'rgba(237,233,221,.35)',2));
+  line(Array.from({length:N_PRE+N_POST},(_,i)=>mean(throws.map(t=>t.elbow[i]))),'#c9a24b',5);
+}
+
+const fileCam = $('#fileCam'), filePick = $('#filePick');
+$('#vidCam').onclick = () => fileCam.click();
+$('#vidPick').onclick = () => filePick.click();
+fileCam.onchange = filePick.onchange = e => {
+  const input = e.target, files = [...input.files];
+  analyzeFiles(files).finally(() => { input.value = ''; });
+};
+
+async function scanVideo(v, label){
+  const out = [], W = v.videoWidth, H = v.videoHeight, [si,ei,wi] = IDX[arm];
+  const dur = Math.min(v.duration || 0, 12), step = 1/60;
+  for (let t = 0.001; t <= dur; t += step) {
+    await new Promise(ok => { v.addEventListener('seeked', ok, {once:true}); v.currentTime = t; });
+    const res = landmarker.detectForVideo(v, performance.now());
+    const lm = res.landmarks && res.landmarks[0];
+    if (lm) {
+      const P = i => ({x:lm[i].x*W, y:lm[i].y*H});
+      out.push({t:t*1000, s:P(si), e:P(ei), w:P(wi)});
+    }
+    if (out.length % 20 === 0) say(label + ': analysiere … ' + Math.round(t/dur*100) + ' %');
+  }
+  return out;
+}
+
+async function analyzeFiles(files){
+  if (!files.length || state === 'rec' || state === 'count') return;
+  const v = document.createElement('video');
+  v.muted = true; v.playsInline = true; v.preload = 'auto';
+  let ok = 0, fail = 0;
+  try {
+    say('Modell wird geladen …');
+    await ensureModel();
+    for (const [n,f] of files.entries()) {
+      const label = 'Video ' + (n+1) + ' von ' + files.length;
+      const url = URL.createObjectURL(f);
+      try {
+        await new Promise((res,rej) => { v.onloadeddata = res; v.onerror = () => rej(new Error('Video nicht lesbar')); v.src = url; });
+        const t = analyze(await scanVideo(v, label));
+        if (t) { throws.push(t); ok++; } else fail++;
+      } catch(e) { fail++; }
+      URL.revokeObjectURL(url);
+    }
+    save(); render();
+    say(ok + (ok === 1 ? ' Wurf' : ' Würfe') + ' erkannt' + (fail ? ', ' + fail + ' Video(s) ohne erkannten Wurf. Dort müssen Schulter, Ellbogen und Handgelenk durchgehend sichtbar sein.' : '.'));
+  } catch(err) {
+    say('Das Posenmodell konnte nicht geladen werden (' + (err.message || err) + '). Die Seite braucht Internet und Zugriff auf cdn.jsdelivr.net und storage.googleapis.com.');
+  }
+}
+
+$('#delLast').onclick = () => { throws.pop(); save(); render(); };
+$('#delAll').onclick = () => { if (confirm('Alle gespeicherten Würfe löschen?')) { throws = []; save(); render(); } };
+render();
+</script>
+<script>
+if ('serviceWorker' in navigator) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+</script>
+</body>
+</html>
